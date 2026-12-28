@@ -1,3 +1,9 @@
 node_modules/
+<<<<<<< HEAD
+data.db
 .env
 *.log
+=======
+data.db
+.env
+>>>>>>> f9d087ce6b83288d8aa53c9dd2397b87c745cc5a
