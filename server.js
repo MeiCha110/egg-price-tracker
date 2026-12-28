@@ -1,16 +1,13 @@
-import express from 'express';
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import sqlite3Module from 'sqlite3';
-
-const sqlite3 = sqlite3Module.verbose();
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const express = require('express');
+const fs = require('fs');
+const path = require('path');
+const sqlite3 = require('sqlite3').verbose();
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+const MOA_API_URL = 'https://data.moa.gov.tw/Service/OpenData/FromM/PoultryTransBoiledChickenData.aspx';
+const PRODUCT_NAME = '雞蛋（產地價／台斤）';
 
-// 解析 JSON 請求與提供 public 資料夾內的靜態網頁
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
 
@@ -30,7 +27,67 @@ const db = new sqlite3.Database(dbPath, (err) => {
   }
 });
 
-// 初始化資料表；若為全新空資料庫，先寫入 4 筆預設蛋價資料方便展示變化
+// 將 2026/12/27 格式統一轉成 2026-12-27
+function normalizeDate(raw) {
+  return String(raw || '').trim().replaceAll('/', '-');
+}
+
+// 寫入一筆（若同日期同商品已存在則跳過，避免重複）
+function insertIfNotExists(date, name, price) {
+  return new Promise((resolve, reject) => {
+    db.get(
+      'SELECT id FROM prices WHERE date = ? AND name = ?',
+      [date, name],
+      (err, row) => {
+        if (err) return reject(err);
+        if (row) return resolve(false);
+
+        db.run(
+          'INSERT INTO prices (date, name, price) VALUES (?, ?, ?)',
+          [date, name, price],
+          (insertErr) => {
+            if (insertErr) return reject(insertErr);
+            resolve(true);
+          }
+        );
+      }
+    );
+  });
+}
+
+// 從農業部 Open Data JSON 同步最新蛋價（預設取最新 30 筆）
+async function syncFromMoa(limit = 30) {
+  const res = await fetch(MOA_API_URL);
+  if (!res.ok) {
+    throw new Error(`農業部 API 回應異常（HTTP ${res.status}）`);
+  }
+
+  const data = await res.json();
+  if (!Array.isArray(data)) {
+    throw new Error('農業部 API 回傳格式非預期陣列');
+  }
+
+  const recentRows = data.slice(0, limit);
+  let added = 0;
+
+  for (const item of recentRows) {
+    const rawDate = item['日期'];
+    const rawPrice = item['雞蛋(產地)'] ?? item['雞蛋(產地價)'] ?? item['雞蛋(產地價)(元/台斤)'];
+    const date = normalizeDate(rawDate);
+    const price = Number(rawPrice);
+
+    if (!date || !Number.isFinite(price) || price <= 0) {
+      continue;
+    }
+
+    const inserted = await insertIfNotExists(date, PRODUCT_NAME, price);
+    if (inserted) added++;
+  }
+
+  return { checked: recentRows.length, added };
+}
+
+// 初始化資料表；若資料庫為空，啟動時自動同步農業部資料
 db.serialize(() => {
   db.run(`
     CREATE TABLE IF NOT EXISTS prices (
@@ -39,25 +96,21 @@ db.serialize(() => {
       name TEXT NOT NULL,
       price REAL NOT NULL
     )
-  `);
+  `, () => {
+    db.get('SELECT COUNT(*) AS count FROM prices', async (err, row) => {
+      if (err || !row || row.count > 0) return;
 
-  db.get('SELECT COUNT(*) AS count FROM prices', (err, row) => {
-    if (!err && row && row.count === 0) {
-      const seedData = [
-        ['2023-03-10', '白蛋（產地價／台斤）', 45.5],
-        ['2024-06-15', '白蛋（產地價／台斤）', 28.5],
-        ['2025-11-20', '白蛋（產地價／台斤）', 32.5],
-        ['2026-12-20', '洗選白蛋（10入／盒）', 68]
-      ];
-      const stmt = db.prepare('INSERT INTO prices (date, name, price) VALUES (?, ?, ?)');
-      seedData.forEach((item) => stmt.run(item[0], item[1], item[2]));
-      stmt.finalize();
-      console.log('已寫入 4 筆初始蛋價範例資料');
-    }
+      try {
+        const result = await syncFromMoa(30);
+        console.log(`已從農業部 Open Data 同步完成：新增 ${result.added} 筆真實蛋價`);
+      } catch (syncErr) {
+        console.error('啟動自動同步農業部資料失敗，請稍後在網頁按「同步」按鈕:', syncErr.message);
+      }
+    });
   });
 });
 
-// 查詢物價紀錄（支援 ?keyword= 關鍵字篩選商品名稱或日期）
+// API：查詢物價紀錄（支援 ?keyword=）
 app.get('/api/prices', (req, res) => {
   const keyword = (req.query.keyword || '').trim();
 
@@ -67,9 +120,7 @@ app.get('/api/prices', (req, res) => {
       'SELECT id, date, name, price FROM prices WHERE name LIKE ? OR date LIKE ? ORDER BY date DESC, id DESC',
       [like, like],
       (err, rows) => {
-        if (err) {
-          return res.status(500).json({ error: '查詢資料庫失敗' });
-        }
+        if (err) return res.status(500).json({ error: '查詢資料庫失敗' });
         res.json(rows);
       }
     );
@@ -78,20 +129,18 @@ app.get('/api/prices', (req, res) => {
       'SELECT id, date, name, price FROM prices ORDER BY date DESC, id DESC',
       [],
       (err, rows) => {
-        if (err) {
-          return res.status(500).json({ error: '查詢資料庫失敗' });
-        }
+        if (err) return res.status(500).json({ error: '查詢資料庫失敗' });
         res.json(rows);
       }
     );
   }
 });
 
-// 新增一筆物價紀錄
+// API：新增一筆物價紀錄
 app.post('/api/prices', (req, res) => {
   const { date, name, price } = req.body;
-  const cleanDate = (date || '').trim();
-  const cleanName = (name || '').trim();
+  const cleanDate = normalizeDate(date);
+  const cleanName = String(name || '').trim();
   const numericPrice = Number(price);
 
   if (!cleanDate || !cleanName || !Number.isFinite(numericPrice) || numericPrice <= 0) {
@@ -102,9 +151,7 @@ app.post('/api/prices', (req, res) => {
     'INSERT INTO prices (date, name, price) VALUES (?, ?, ?)',
     [cleanDate, cleanName, numericPrice],
     function (err) {
-      if (err) {
-        return res.status(500).json({ error: '寫入資料庫失敗' });
-      }
+      if (err) return res.status(500).json({ error: '寫入資料庫失敗' });
       res.status(201).json({
         id: this.lastID,
         date: cleanDate,
@@ -115,12 +162,23 @@ app.post('/api/prices', (req, res) => {
   );
 });
 
-// 刪除一筆紀錄（方便測試時誤輸修正）
+// API：手動觸發同步農業部最新蛋價
+app.post('/api/sync', async (req, res) => {
+  try {
+    const result = await syncFromMoa(30);
+    res.json({
+      message: `同步完成：檢查最新 ${result.checked} 筆，新增 ${result.added} 筆`,
+      ...result
+    });
+  } catch (err) {
+    res.status(502).json({ error: `同步失敗：${err.message}` });
+  }
+});
+
+// API：刪除一筆紀錄
 app.delete('/api/prices/:id', (req, res) => {
   db.run('DELETE FROM prices WHERE id = ?', [req.params.id], function (err) {
-    if (err) {
-      return res.status(500).json({ error: '刪除資料失敗' });
-    }
+    if (err) return res.status(500).json({ error: '刪除資料失敗' });
     res.json({ deleted: this.changes });
   });
 });
